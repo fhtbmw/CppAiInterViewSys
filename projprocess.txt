@@ -1,0 +1,586 @@
+============================
+完整项目流程
+============================
+
+【第一部分：程序入口 - CLI模式】
+-> main() [src/main.cpp]:
+   -> 解析命令行参数(CLI11): --config-file --candidate --resume --model 等
+   ---> Config::Instance().LoadFromFile(config_file_path):
+        -> 打开JSON文件(ifstream)
+
+        ---> 解析audio配置区(input/output: chunk/channels/sample_rate/bit_size/format)
+
+        ---> 解析ws配置区(base_url + headers认证信息)
+             -> 若无 X-Api-Connect-Id，调用 common::GenerateUUID() 生成
+
+        ---> 解析dialog配置区(bot_name/system_role/speaking_style等)
+
+        ---> 解析tts配置区(speaker/channel/format/sample_rate)
+
+        ---> 解析asr配置区(vad_silence_duration/vad_speech_trigger_duration等)
+
+        ---> 解析llm配置区(api_url/api_key/model/temperature/max_tokens/timeout)
+
+        ---> Config::ValidateConfiguration(): 校验各参数范围合法性
+
+   ---> Logger::Init("interview.log", debug_mode): 初始化日志系统
+
+   ---> 若命令行提供了LLM配置参数，覆盖Config中的默认值
+
+   ---> sleep(INTERVIEW_START_DELAY=3s): 给用户准备时间
+
+   ---> 创建 DialogSession session(candidate_name):
+        -> DialogSessionImpl构造:
+           -> make_shared<InterviewSession>(candidate_name) 创建面试会话
+           ---> InterviewStateMachine::Instance().Reset() 重置全局状态机
+
+   ---> 若有简历PDF文件:
+        -> session.ConfigureResumeInterview(resume_pdf_path, min_questions):
+           [参见第二部分-路线B]
+   ---> 否则:
+        -> session.ConfigureDefaultInterview(min_questions):
+           [参见第二部分-路线A]
+
+   ---> 注册信号处理器(SIGINT/SIGTERM -> SignalHandler() -> g_session->Stop())
+
+   ---> session.Start(): [参见第三部分]
+
+   ---> 主循环轮询: while(session.IsRunning()) sleep(MAIN_LOOP_INTERVAL=100ms)
+
+   ---> 会话结束后: g_session = nullptr, return 0
+
+
+【第二部分：问题生成（Start前）】
+
+-- 路线A: GenerateDefaultQuestions(min_questions) 
+-> DialogSession::ConfigureDefaultInterview():
+   -> InterviewSession::GenerateDefaultQuestions():
+      -> 构造通用简历描述的文本(generic_resume)
+      ---> LLMClient::GenerateQuestionsFromResume(generic_resume, min_questions):
+           -> 构造system_prompt(面试官角色 + JSON格式要求 + 难度分布)
+
+           ---> 构造user_prompt(简历内容 + "生成N个面试问题")
+
+           ---> LLMClient::SendMessage(user_prompt, system_prompt):
+                -> 构造 Message 列表: [{"system":...}, {"user":...}]
+
+                ---> LLMClient::SendConversation(messages):
+                     -> LLMClientImpl::BuildRequestBody(messages):
+                     ---> 获取LLMConfig(model/temperature/max_tokens)
+                     ---> 构造JSON请求体: {"model_config":{...}, "messages":[...]}
+
+                ---> LLMClientImpl::CallAPI(request_body):
+                     -> curl_easy_init()
+                     ---> 设置HTTP头(Content-Type: application/json, Authorization: Bearer)
+                     ---> curl_easy_setopt(URL/POSTFIELDS/WRITEFUNCTION/TIMEOUT/SSL)
+                     ---> curl_easy_perform() 发送HTTP POST请求
+                     ---> 检查HTTP状态码(200)和CURL错误码
+                     ---> curl_easy_cleanup()
+
+                ---> LLMClientImpl::ExtractResponse(response_str):
+                     -> json::parse(response_str)
+                     ---> 提取 choices[0].message.content
+
+           ---> 返回LLM回复的文本
+
+           ---> common::ParseJSONFromResponse(response, '[', ']'):
+                -> ExtractJSON(): 从文本中查找 '[' 和 ']' 边界
+                -> json::parse(json_str) 解析为JSON数组
+         ---> 返回 questions (JSON数组)
+      ---> llm_questions = questions
+      ---> current_question_index = 0
+      ---> max_questions = questions.size()
+
+-- 路线B: LoadQuestionsFromResume(resume_pdf_path, min_questions)
+-> DialogSession::ConfigureResumeInterview():
+   -> InterviewSession::LoadQuestionsFromResume(resume_pdf_path, min_questions):
+      -> PDFParser::IsValidPDF(pdf_path):
+         -> PoDoFo::PdfMemDocument::Load(pdf_path) 尝试加载
+         ---> 加载成功返回true, 失败返回false
+
+      ---> PDFParser::ExtractText(pdf_path):
+         -> PoDoFo::PdfMemDocument::Load(pdf_path)
+         ---> document.GetPages().GetCount() 获取总页数
+         ---> 遍历每一页:
+              -> page.ExtractTextTo(entries) 提取文本条目
+              ---> 拼接 entry.Text
+         ---> 返回提取的 resume_text
+
+      ---> LLMClient::GenerateQuestionsFromResume(resume_text, min_questions):
+         [过程同路线A的LLM调用]
+
+      ---> llm_questions = questions, 设置索引和数量
+
+
+【第三部分：DialogSession::Start() - 启动会话】
+-> DialogSessionImpl::Start():
+   -> Config::Instance() 获取全局配置
+
+   ---> 创建 AudioDeviceManager(input_cfg, output_cfg):
+        -> AudioManagerImpl构造:
+           -> Pa_Initialize() 初始化PortAudio库
+   
+   ---> 创建 RealtimeClient(ws_cfg.base_url, ws_cfg.headers):
+        -> RealtimeClientImpl构造:
+           -> ssl_ctx_(ssl::context::tlsv12_client) 创建SSL上下文
+           ---> ssl_ctx_.set_default_verify_paths()
+           ---> ssl_ctx_.set_verify_mode(ssl::verify_none)
+           ---> ParseUrl(): 解析URL为 host_/port_/path_
+
+   ---> realtime_client->SetResponseCallback(lambda):
+        -> 注册回调: HandleServerResponse(response) 用于处理服务器返回消息
+   
+   ---> TransitionToState(kConnecting): 切换状态机为连接中
+
+   ---> realtime_client->Connect(): [参见第四部分]
+   
+   ---> sleep(CONNECTION_STABILIZE_DELAY=100ms): 等待连接稳定
+   
+   ---> audio_manager->OpenInputStream(): [参见第五部分-音频输入]
+        -> audio_manager->OpenOutputStream(): [参见第五部分-音频输出]
+
+   ---> is_running = true
+  
+   ---> 启动 playback_thread: std::thread(PlaybackThreadFunc) [参见第七部分]
+   
+   ---> 启动 microphone_thread: std::thread(MicrophoneThreadFunc) [参见第六部分]
+   
+   ---> is_playing_audio = true (设置面试官正在说话标记)
+   
+   ---> interview_session->GetIntroPrompt(): 获取开场白文本
+   
+   ---> SendInterviewerPrompt(intro, true):
+        -> realtime_client->SendTextQuery(text, IsDircetRead):
+           -> 构造 prompt(文本 + "后续对应于面试者的回答都只回复[好的，我们继续]")
+           ---> 构造 payload: {"content": prompt}
+           ---> Protocol::BuildFullRequest(CHAT_TEXT_QUERY, session_id_, payload):
+                -> GenerateHeader(CLIENT_FULL_REQUEST, MSG_WITH_EVENT, JSON, NO_COMPRESSION):
+                   -> 生成4字节协议头: [version+header_size] [msg_type+flags] [serial+compress] [reserved]
+                ---> AppendUint32BigEndian(event) 追加4字节事件号
+                ---> AppendUint32BigEndian(session_id.size()) + session_id数据
+                ---> payload.dump() 序列化为字符串
+                ---> AppendUint32BigEndian(payload.size()) + payload数据
+
+           ---> ws_->write(net::buffer(message)): WebSocket发送二进制数据
+
+【第四部分：RealtimeClient::Connect() - WebSocket连接】
+-> RealtimeClientImpl::Connect():
+   -> resolver_.resolve(host_, port_) DNS解析主机
+
+   ---> 创建 websocket::stream<beast::ssl_stream<tcp::socket>> 对象
+   
+   ---> SSL_set_tlsext_host_name(SSL*, host_): 设置SNI主机名(TLS扩展)
+   
+   ---> net::connect(tcp_socket, results): TCP连接服务器
+   
+   ---> ws_->next_layer().handshake(ssl::stream_base::client): SSL握手
+   
+   ---> ws_->set_option(decorator): 设置自定义HTTP头(headers_ + User-Agent)
+   
+   ---> ws_->binary(true): 二进制模式
+   
+   ---> ws_->auto_fragment(false): 禁用自动分帧
+   
+   ---> ws_->write_buffer_bytes(16384): 设置写缓冲区
+   
+   ---> ws_->control_callback(lambda): 禁用WebSocket控制帧超时(忽略ping/pong)
+   
+   ---> ws_->set_option(timeout): idle_timeout=0(禁用), handshake_timeout=30s, keep_alive_pings=false
+   
+   ---> ws_->handshake(host_, path_): WebSocket握手
+   
+   ---> connected_ = true
+   
+   ---> SendStartConnection(): [应用层协议-start_connection]
+        -> Protocol::BuildFullRequest(START_CONNECTION, "", {}) 构建请求
+        ---> ws_->write() 发送
+        ---> ws_->read() 阻塞接收响应
+        ---> Protocol::ParseResponse(data) 解析响应
+
+   ---> SendStartSession(): [应用层协议-start_session]
+        -> session_id_ = GenerateUUID() 生成会话ID
+        ---> Config::GenerateStartSessionRequest() 构造payload(ASR/TTS/Dialog配置)
+        ---> Protocol::BuildFullRequest(START_SESSION, session_id_, payload) 构建请求
+        ---> ws_->write() 发送(响应由接收线程处理)
+   
+   ---> StartReceiveThread(): [启动接收线程]
+      -> running_ = true
+      --> receive_thread_ = std::thread(ReceiveLoop)
+         -> ReceiveLoop():
+            -> while(running_ && connected_):
+               -> ReceiveResponse():
+                  -> ws_->read(buffer) 阻塞等待数据
+                  ---> net::buffer_copy 转换为vector<uint8_t>
+                  ---> Protocol::ParseResponse(data): [参见第十一部分]
+               ---> callback_(response) 调用 HandleServerResponse [参见第八部分]
+               ---> 若 event == SESSION_FINISHED/ENDED, running_ = false, break
+
+
+【第五部分：音频设备管理】
+-- 输入流(麦克风) OpenInputStream() --
+-> AudioManagerImpl::OpenInputStream():
+   -> Pa_GetDefaultInputDevice() 获取默认输入设备
+   ---> 配置 PaStreamParameters(channelCount/paInt16/latency)
+   ---> Pa_OpenStream(&input_stream_, &input_params, nullptr, sample_rate, chunk, paClipOff, nullptr, nullptr)  
+   ---> Pa_StartStream(input_stream_) 启动流
+
+-- 输出流(扬声器) OpenOutputStream() --
+-> AudioManagerImpl::OpenOutputStream():
+   -> Pa_GetDefaultOutputDevice() 获取默认输出设备
+   ---> 配置 PaStreamParameters(channelCount/paFloat32/latency)
+   ---> Pa_OpenStream(&output_stream_, nullptr, &output_params, sample_rate, chunk, paClipOff, nullptr, nullptr)
+   ---> Pa_StartStream(output_stream_) 启动流
+
+-- ReadAudio() 读麦克风 --
+-> Pa_ReadStream(input_stream_, buffer, chunk): 阻塞读取，返回 int16_t PCM数据
+   -> 若 paInputOverflowed 则记录警告继续
+
+-- WriteAudio(float数据) 写扬声器 --
+-> Pa_WriteStream(output_stream_, audio, frames): 写入 Float32 数据进行播放
+   -> 若 paOutputUnderflowed 则记录警告(播放卡顿但会自动恢复)
+
+-- Cleanup() 清理 --
+-> Pa_StopStream/Pa_CloseStream(input_stream_)
+-> Pa_StopStream/Pa_CloseStream(output_stream_)
+-> Pa_Terminate()
+
+
+【第六部分：MicrophoneThreadFunc - 录音线程】
+-> while(is_running):
+   -> audio_manager->ReadAudio(): 读取 int16_t 麦克风PCM数据
+
+   ---> 准备 audio_bytes (int16_t * 2 转换为 uint8_t 数组)
+
+   ---> 判断 is_playing_audio:
+        -> false(候选人说话): std::memcpy(audio_bytes, audio_data) 发送真实录音
+        ---> true(面试官说话): std::memset(audio_bytes, 0) 发送静音(保持音频流连续性)
+
+   ---> realtime_client->SendAudioData(audio_bytes):
+        -> Protocol::BuildClientAudioRequest(TASK_REQUEST, session_id_, audio):
+           -> GenerateHeader(CLIENT_AUDIO_ONLY_REQUEST, MSG_WITH_EVENT, NO_SERIALIZATION, NO_COMPRESSION)
+           ---> AppendUint32BigEndian(event) + session_id长度/数据 + audio大小/数据
+        ---> ws_->write(net::buffer(message)) 发送音频数据到服务器
+
+   ---> sleep(AUDIO_SEND_INTERVAL=10ms) 发送间隔
+
+【第七部分：PlaybackThreadFunc - 播放线程】
+-> while(is_running):
+   -> audio_queue_cv.wait_for(lock, AUDIO_QUEUE_WAIT=1s): 等待队列有数据或退出
+   
+   ---> 若 !is_running: break
+   
+   ---> 从 audio_queue.front() 取出 Float32 音频数据并 pop
+   
+   ---> 若队列空: queue_empty = true
+
+   ---> 若有音频数据:
+        -> audio_manager->WriteAudio(audio_data):
+           -> Pa_WriteStream(output_stream_, audio, frames) 播放
+
+   ---> 若 queue_empty && tts_cnt == 0 (队列空且服务器TTS全部结束):
+        -> is_playing_audio.exchange(false) 标记面试官说完
+        -> TransitionToState(kIdle) 切换到空闲状态
+        -> ProcessPendingAnswer(): [参见第九部分]
+
+【第八部分：HandleServerResponse + HandleEvent - 服务器消息处理】
+-- HandleServerResponse(response) [在ReceiveLoop的callback中调用]
+-> 若 response.message_type == "SERVER_ACK" && payload_bytes非空:
+   -> payload_bytes 是 Float32 PCM音频数据
+   ---> 重新解释为 float* 数组, 构造 vector<float>
+   ---> 加锁 push 到 audio_queue
+   ---> audio_queue_cv.notify_one() 唤醒播放线程
+   ---> return
+
+-> 若 response.message_type == "SERVER_FULL_RESPONSE":
+   -> HandleEvent(response.event, response.payload): [详见下方]
+
+-> 若 response.message_type == "SERVER_ERROR":
+   -> 记录错误日志(code + payload)
+   -> 若 is_playing_audio && tts_cnt==0: is_playing_audio = false
+
+-- HandleEvent(event, payload) --
+-> event == TTS_START(350):
+   -> tts_cnt++ 增加TTS计数
+   -> is_playing_audio = true
+   -> TransitionToState(kInterviewerSpeaking)
+
+-> event == TTS_END(359):
+   -> tts_cnt-- (注意: 不立即切换状态, 由PlaybackThreadFunc在队列为空时切换)
+
+-> event == USER_START_SPEAKING(450):
+   -> 若 is_playing_audio: 忽略(面试官说话时误触发)
+   -> TransitionToState(kCandidateSpeaking)
+   -> 清空 audio_queue 播放队列
+   -> tts_cnt = 0 强制重置
+
+-> event == ASR_RESULT(451):
+   -> 若 is_playing_audio: 忽略
+   -> 解析 payload.results[0] 获取 text 和 is_interim
+   -> 若 is_final(最终结果):
+      -> dialog_content_callback("candidate", text, qidx) 更新UI
+      -> pending_answer = text 保存待处理回答
+      -> TransitionToState(kInterviewerThinking)
+
+-> event == USER_STOP_SPEAKING(459):
+   -> 若 is_playing_audio: 忽略
+   -> TransitionToState(kInterviewerThinking)
+
+-> event == SESSION_FINISHED(152) || SESSION_ENDED(153):
+   -> TransitionToState(kSessionEnding)
+   -> Stop(): [参见第十二部分]
+   -> TransitionToState(kCompleted)
+
+
+【第九部分：ProcessPendingAnswer - 处理候选人回答】
+-> 从 pending_answer_mutex 保护下取出 pending_answer
+-> 若 answer 为空: return
+
+-- 分支1: 开场白后的第一个回答(自我介绍) --
+-> 若 !is_intro_done:
+   -> is_intro_done = true
+   -> interview_session->GetFirstQuestion():
+      -> 从 llm_questions[0] 取出第一个问题
+      -> current_question_index = 0
+      -> 返回 "第1题：" + question_text
+   -> SendNextPrompt(first_question, false): [参见第十部分]
+
+-- 分支2: 正常面试回答 --
+-> interview_session->RecordAnswer(answer): [记录并评分]
+   -> 构造 InterviewRecord(answer + 时间戳)
+   -> 从 llm_questions[current_question_index] 取出当前问题信息
+   -> LLMClient::EvaluateAnswer(question, answer):
+      -> 构造 system_prompt(评分标准0-100 + 追问判断标准)
+      -> 构造 user_prompt(问题 + 候选人回答)
+      -> SendMessage() -> SendConversation() -> CallAPI() [过程同LLM调用]
+      -> ParseJSONFromResponse(response) 解析JSON
+      -> 返回 {"score", "feedback", "need_followup", "followup_question", "strengths", "weaknesses"}          
+   -> 根据LLM评估结果:
+      -> record.score = llm_eval["score"]
+      -> record.feedback = llm_eval["feedback"]
+      -> 若 need_followup && 未追问过:
+         -> followup_question = llm_eval["followup_question"] 设置追问
+      -> 否则 followup_question.clear()
+   -> records.push_back(record)
+   -> total_score += record.score
+
+-> 判断下一步操作:
+   -> 若 ShouldFollowUp()(有追问):
+      -> GetFollowUpQuestion() 返回 "追问：" + followup_question
+      -> SendNextPrompt(followup_question, false)
+   -> 若 !IsComplete()(还有下一题):
+      -> GetNextQuestion():
+         -> current_question_index++
+         -> 从 llm_questions[current_question_index] 取出问题
+         -> 返回 "第N题：" + question_text
+      -> SendNextPrompt(next_question, false)
+   -> 否则 面试结束:
+      -> interview_session->GenerateSummary():
+         -> 若 summary_text 已有值, 直接返回(缓存)
+         -> 准备 records_json(所有问答记录)
+         -> LLMClient::GenerateSummary(records_json, resume_text):
+            -> 构造 system_prompt(综合评估要求 + JSON格式)
+            -> 构造 user_prompt(面试记录 + 简历)
+            -> SendMessage() -> SendConversation() -> CallAPI()
+            -> ParseJSONFromResponse(response) 解析JSON
+            -> 返回 {"overall_score", "summary", "strengths", "weaknesses",
+                     "suggestions", "recommendation", "hiring_level"}
+         -> 格式化总结文本(总评 + 录用建议 + 级别 + 感谢语)
+         -> summary_text = oss.str() 缓存结果
+         -> 返回 summary_text
+      -> final_summary = summary (保存到成员变量供语音播报)
+      -> SendNextPrompt(summary, false) 发送总结到TTS
+      -> TransitionToState(kIdle)
+      -> 创建 delay_thread:
+         -> sleep(INTERVIEW_END_DELAY=5s) 等待总结播放完毕
+         -> self->Stop() 停止会话
+
+
+【第十部分：SendNextPrompt - 发送面试官文本】
+-> is_playing_audio = true
+-> dialog_content_callback("interviewer", prompt, qidx) 更新UI
+-> SendInterviewerPrompt(prompt, IsDircetRead):
+   -> realtime_client->SendTextQuery(text, IsDircetRead):
+      -> 根据IsDircetRead构造prompt(直接朗读 vs 正常回复)
+      -> 构造 payload: {"content": prompt}
+      -> Protocol::BuildFullRequest(CHAT_TEXT_QUERY, session_id_, payload) 构建协议包
+      -> ws_->write(net::buffer(message)) 发送到WebSocket
+      -> 服务器接收后开始TTS合成，通过 SERVER_ACK 返回音频 → HandleServerResponse → audio_queue → PlaybackThreadFunc
+
+
+【第十一部分：Protocol::ParseResponse - 协议解析】
+-> data 长度校验(至少4字节头部)
+-> 解析头部(4字节):
+   -> version = data[0] >> 4
+   -> header_size = data[0] & 0x0F
+   -> message_type = data[1] >> 4
+   -> message_flags = data[1] & 0x0F
+   -> serialization = data[2] >> 4
+   -> compression = data[2] & 0x0F
+-> 计算 payload_start = header_size * 4
+
+-> 若 message_type == SERVER_FULL_RESPONSE 或 SERVER_ACK:
+   -> result.message_type = "SERVER_ACK" 或 "SERVER_FULL_RESPONSE"
+   -> 若 flags 包含序列号: 读取4字节 int32_t sequence
+   -> 若 flags 包含事件: 读取4字节 uint32_t event
+      -> 若不应跳过session_id: 读取4字节长度 + session_id字符串
+      -> 若应读取connect_id: 读取4字节长度 + connect_id字符串
+   -> 读取4字节 payload_size
+   -> 读取 payload_size 字节的 payload_data
+   -> 若 compression == GZIP: payload_data = DecompressGzip(payload_data):
+      -> inflateInit2(15+16) + inflate() 循环解压
+   -> 若 serialization == JSON:
+      -> std::string(payload_data) -> json::parse() -> result.payload
+   -> 若 serialization == NO_SERIALIZATION:
+      -> result.is_binary = true, result.payload_bytes = payload_data
+
+-> 若 message_type == SERVER_ERROR_RESPONSE:
+   -> result.message_type = "SERVER_ERROR"
+   -> 读取4字节 error_code -> result.code
+   -> 读取4字节 payload_size
+   -> GZIP解压(如有)
+   -> result.payload = {"error": error_msg}
+
+
+【第十二部分：DialogSessionImpl::Stop() - 停止会话】
+-> 若 !is_running: return
+-> is_running = false
+-> audio_queue_cv.notify_all() 唤醒所有等待线程
+-> 若 microphone_thread.joinable(): microphone_thread.join() 等待录音线程结束
+-> 若 playback_thread.joinable(): playback_thread.join() 等待播放线程结束
+-> realtime_client->Close(): [应用层断开连接]
+   -> running_ = false (停止接收线程)
+   -> SendFinishSession():
+      -> Protocol::BuildFullRequest(FINISH_SESSION, session_id_, {})
+      -> ws_->write() 发送
+   -> SendFinishConnection():
+      -> Protocol::BuildFullRequest(FINISH_CONNECTION, "", {})
+      -> ws_->write() 发送
+      -> ws_->read() 接收响应
+      -> Protocol::ParseResponse() 解析
+   -> ws_->close(websocket::close_code::normal) 关闭WebSocket
+   -> connected_ = false
+   -> receive_thread_.join() 等待接收线程结束
+-> audio_manager->Cleanup() 清理音频设备
+-> interview_session->SaveReport(): [保存报告]
+   -> 生成文件名: "interview_report_YYYYMMDD_HHMMSS.json"
+   -> GenerateReport():
+      -> 计算 avg_score, duration_minutes
+      -> 构造 report JSON:
+         -> candidate_name, interview_date, duration_minutes
+         -> total_questions, average_score, total_score
+         -> records[] (所有问答记录含评分)
+         -> evaluation(评级: 优秀/良好/中等/待提高)
+         -> summary_text = GenerateSummary(): [若缓存有值直接返回，否则调LLM]
+            -> LLMClient::GenerateSummary() [过程同第九部分面试结束分支]
+         -> 返回 report JSON
+   -> ofs << report.dump(2): 美化JSON(2空格缩进)写入文件
+-> 检查 final_summary:
+   -> 若有缓存值 → summary_copy = final_summary
+   -> 若为空 → GenerateSummary() 重新生成(LLM调用, 已有缓存则直接返回)
+   -> LogMultilineBlock("[面试总结回顾]", summary_copy) 控制台打印总结
+
+
+【第十三部分：RealtimeClient::Close() + SendFinish - 断开连接详细】
+-- Close() --
+-> running_ = false
+-> SendFinishSession():
+   -> Protocol::BuildFullRequest(FINISH_SESSION, session_id_, {})
+   -> ws_->write()
+-> SendFinishConnection():
+   -> Protocol::BuildFullRequest(FINISH_CONNECTION, "", {})
+   -> ws_->write()
+   -> ws_->read() (阻塞接收服务器响应)
+   -> Protocol::ParseResponse()
+-> ws_->close(normal)
+-> connected_ = false
+-> receive_thread_.join()
+
+
+【第十四部分：LLMClient API调用通用流程】
+LLMClient的所有功能(生成问题/评估回答/生成总结)复用相同底层流程:
+
+-> LLMClient::SendMessage(user_msg, system_prompt):
+   -> 构造 messages = [{"system": system_prompt}, {"user": user_msg}]
+
+-> LLMClient::SendConversation(messages):
+   -> BuildRequestBody(messages):
+      -> 获取 LLMConfig(model/temperature/max_tokens)
+      -> 构造:
+         {
+           "model_config": {"name":..., "temperature":..., "max_tokens":...},
+           "model": ..., "temperature": ..., "max_tokens": ...,
+           "messages": [{"role":"system/user","content":"..."}, ...]
+         }
+   -> CallAPI(request_body):
+      -> curl_easy_init()
+      -> curl_slist_append("Content-Type: application/json; charset=utf-8")
+      -> curl_slist_append("Authorization: Bearer " + api_key)
+      -> curl_easy_setopt(URL/POSTFIELDS/WRITEFUNCTION/TIMEOUT/SSL_VERIFYPEER)
+      -> curl_easy_perform() 发送请求
+      -> curl_easy_getinfo(CURLINFO_RESPONSE_CODE) 检查HTTP状态码
+      -> curl_easy_cleanup() + curl_slist_free_all()
+      -> 返回 response_string
+   -> ExtractResponse(response_string):
+      -> json::parse(response_string)
+      -> 提取 choices[0].message.content
+      -> 返回文本内容
+
+-- 三个高层方法调用 SendMessage 的不同prompt --
+
+1. GenerateQuestionsFromResume(resume_text, min_questions):
+   -> system_prompt: 面试官角色 + JSON数组格式要求
+   -> user_prompt: 简历内容 + "生成N个问题"
+   -> ParseJSONFromResponse(response, '[', ']') 解析JSON数组
+
+2. EvaluateAnswer(question, answer):
+   -> system_prompt: 评分标准(0-100分) + 追问判断 + JSON格式
+   -> user_prompt: "问题：" + question + "\n候选人回答：" + answer
+   -> ParseJSONFromResponse(response, '{', '}') 解析JSON对象
+
+3. GenerateSummary(interview_records, resume_text):
+   -> system_prompt: 综合评估要求 + JSON格式
+   -> user_prompt: 面试记录JSON + 简历文本
+   -> ParseJSONFromResponse(response, '{', '}') 解析JSON对象
+
+
+【第十五部分：状态机(InterviewStateMachine)转换图】
+-> kConnecting(0):      [Start()] ---> realtime_client->Connect()
+-> kInterviewerSpeaking:   [TTS_START事件] 面试官说话中
+-> kIdle:                  [音频队列空+tts_cnt==0] 等待候选人说话
+-> kCandidateSpeaking:     [USER_START_SPEAKING事件] 候选人说话中
+-> kInterviewerThinking:   [ASR_RESULT最终结果 / USER_STOP_SPEAKING] 准备下一题
+-> kSessionEnding:         [SESSION_FINISHED/SESSION_ENDED事件] 收尾
+-> kCompleted:             [Stop()完成] 会话结束
+-> kError:                 [异常]
+
+
+【第十六部分：Qt GUI入口 - 备选启动方式】
+-> main_qt.cpp:
+   -> QApplication app(argc, argv)
+   -> Logger::Init("interview_qt.log", true)
+   -> Config::Instance().LoadFromFile(config_path) 尝试多个路径加载
+   -> MainWindow window 创建主窗口
+   -> window.show()
+   -> app.exec() Qt事件循环
+   -> 注: GUI模式下通过MainWindow的按钮触发与CLI模式相同流程
+      (ConfigureResumeInterview / ConfigureDefaultInterview + Start + Stop)
+
+
+【第十七部分：线程总览】
+main线程:        主循环轮询 IsRunning()，或GUI事件循环
+microphone_thread: 持续读取麦克风，发送音频到服务器
+playback_thread:   等待audio_queue有数据，播放音频，处理pending_answer
+receive_thread:    阻塞读取WebSocket数据，解析后调用HandleServerResponse回调
+delay_thread:      面试结束时，sleep 5s 后调用 Stop()(detach方式)
+
+
+【第十八部分：关键数据结构】
+audio_queue:     queue<vector<float>>  -- Float32 PCM音频队列(服务器TTS返回)
+pending_answer:  string              -- 候选人ASR最终文本(待评估)
+final_summary:   string              -- 面试总结文本(用于播报/打印)
+llm_questions:   json array          -- LLM生成的面试问题列表
+records:         vector<InterviewRecord> -- 问答记录+评分
+summary_text:    string              -- GenerateSummary()缓存(避免重复调LLM)
+tts_cnt:         atomic<int>         -- TTS_START/TTS_END计数器
+is_playing_audio: atomic<bool>       -- 面试官是否正在说话
+is_running:      atomic<bool>        -- 会话是否运行中

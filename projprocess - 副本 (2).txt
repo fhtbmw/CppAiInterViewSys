@@ -1,0 +1,90 @@
+[StartInterView ->OnStartSession():
+     			  -> UI 初始化 ---> 会话线程:
+	      			                -> 设置语音对话回调(dialog_content_callback) ---> 通过LLM模块配置面试内容:																																												
+																					-> 生成默认问题/根据简历生成问题:																																																																																																																																																		
+																						-> DialogSession::GenerateDefaultQuestions():
+																						   -> InterviewSession::GenerateDefaultQuestions():
+																							  -> 构造默认resume ---> LLMClient::GenerateQuestionsFromResume():	---> InterviewSessionImpl::llm_questions保存生成的json内容文本		
+																												     -> 构造固定promot ---> LLMClient::SendMessage():													---> 解析返回的string:
+																																		    -> 根据LLM API格式要求构造参数 --> 调用API发送数据: -->解析API返回的结果		 -> nlohmann::json ParseJSONFromResponse()解析,返回json对象
+																																										       ->LLMCLientImlp::CallAPI():
+																																										         -> Config::Instance()获取LLMConfig对象 ---> 使用CURL库向API发送HTTP请求: 																																																					     
+																																											                                                 -> curl_easy_init() ---> curl_easy_setopt() -> curl_easy_perform()
+																						-> DialogSession::LoadQuestionsFromResume():
+																						   -> 解析PDF简历文件:  ---> LLMClient::GenerateQuestionsFromResume()【过程同上】 ---> InterviewSessionImpl::llm_questions保存生成的json内容文本【过程同上】 
+																							  -> PDFParser::IsValidPDF():			---> PDFParser::ExtractText():																									
+																							     -> PoDoFo::PdfMemDocument::Load()       -> PoDoFo::PdfMemDocument::Load() ---> PoDoFo::PdfMemDocument::GetCount() ---> PoDoFo::PdfMemDocument::ExtractTextTo()														
+																			   
+																			   ---> 启动会话 DialogSessionImpl::Start():
+																					-> 获取全局静态配置:    								
+																					   -> Config::Instance()	 	 
+																																																
+																					---> 创建音频管理对象(audio_manager):							
+																					     -> make_unique<AudioManager>(AudioConfig)
+									
+																					---> 创建webSock管理对象(realtime_client):					
+																					     -> make_unique<RealtimeClient>(wscfg)
+									
+																					---> 设置TTS/ASR服务回调(回调在realtime_client->Connect()时执行):														
+								  													     -> realtime_client->SetResposeCall(HandleServerResponse(const common::ParsedResponse& response)):
+																							HandleServerResponse(const common::ParsedResponse& response):
+																						    -> response若为"SERVER_ACK",则返回的是音频数据,将返回数据加入播放队列(audio_queue)								
+																					           -> 若为"SERVER_ERROR_RESPONSE"等错误,日志输出->LOG_ERROR(),并将is_playing_audio置为false
+																					          
+																							   ---> 若为"SERVER_FULL_RESPONSE",则是服务器返回了事件,调用HandleEvent():
+																									-> HandleEvent(int event, const nlohmann::json& payload):
+																									   -> 根据event类型做出操作:
+																									      event == events::TTS_START: tts_cnt++; is_playing_audio = true; 切换状态为 kInterviewerSpeaking(InterviewStateMachine::Instance().SetState(kInterviewerSpeaking))
+																										  event == events::TTS_END: tts_cnt--; 这里不立即切换到kIdle状态,因为音频队列中可能还有数据在播放,应该在 PlaybackThreadFunc中音频队列真正为空时切换														
+																										  event == events::USER_START_SPEAKING: 切换为 kCandidateSpeaking;清空音频队列(audio_queue);tts_cnt=0																			
+																										  event == events::ASR_RESULT: 收到用户说活的文本,传入dialog_content_callback以更新UI;切换为kInterviewerThinking
+																										  event == events::USER_STOP_SPEAKING: 切换为kInterviewerThinking
+																										  event == events::SESSION_FINISHED || events::SESSION_ENDED: 结束会话,切换为kSessionEnding和kCompleted;调用Stop():
+																										  -> DialogSessionImpl::Stop():
+																											 -> audio_queue_cv通知 
+
+																										     ---> join microphone_thread、playback_thread,等待线程结束 
+																										
+																										     ---> 保存报告:
+																											      -> InterviewSession::SaveReport(const std::string& filename):
+																												     -> 创建文件 
+																												
+																												     ---> 调用GenerateReport():
+																													      -> 根据InterviewSessionImpl成员变量生成指定格式的json文件 
+																													 
+																													      ---> GenerateSummary():
+																															   -> summary_text有内容则直接返回
+																														       ---> 否则生成json格式LLM总结 LLMClient::GenerateSummary():
+																														            -> 根据传入参数构造promot ---> LLMClient::SendMessage():												  ---> 解析返回的string:
+																																		                           -> 根据LLM API格式要求构造参数 --> 调用API发送数据: -->解析API返回的结果	    -> nlohmann::json ParseJSONFromResponse()解析,返回json对象		
+																													
+																													      ---> 组合并返回json对象																							
+
+																					---> websocket连接服务器:
+																						 -> 切换为kConnecting状态
+																						 ---> realtime_client->Connect():
+																							  -> RealtimeClientImpl::Connect():
+																							     使用boost::beast、boost::asio库
+																								 -> 解析主机端口tcp::resolver::resolve() ---> 创建websocket::stream<beast::ssl_stream<tcp::socket>>对象	---> 设置SNI主机名,告诉服务器客户端要访问的域名SSL_set_tlsext_host_name																					
+																								 
+																								 ---> 连接服务器boost::asio::connect() --->	SSL握手handshake()	---> 设置Websocket set_option() ---> …… 																												
+
+																					---> 打开音频流 
+									
+																					---> 开启播放线程 
+									
+																					---> 开启录音线程																																							   
+																																																																						
+
+																																																																									
+
+
+
+
+
+
+
+
+
+
+

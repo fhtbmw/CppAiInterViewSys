@@ -1,0 +1,268 @@
+C++ 知识总结
+==================
+
+本文件汇总了项目中涉及的核心 C++ 知识点。
+
+---
+
+一、大端序与小端序（Big-Endian / Little-Endian）
+-----------------------------------------------
+
+定义：
+  - 大端序（Big-Endian）：最高位字节在前。符合网络字节序（TCP/IP 标准）。
+  - 小端序（Little-Endian）：最低位字节在前。x86/ARM 小端序架构使用。
+
+字节数组 [0x12, 0x34, 0x56, 0x78] 解释为 uint32_t：
+  - 大端序：0x12345678
+  - 小端序：0x78563412
+
+常用转换函数：
+  - ntohl() / htonl()：网络字节序 ↔ 主机字节序（跨平台）
+  - 手动字节交换：大端→小端 = 字节逆序
+
+项目中 `ReadUint32BigEndian`：
+  - 不是做大小端转换，而是"按大端序解释字节流"。
+  - 假设传入字节数组是大端序排列，直接按位拼接成 uint32_t。
+
+---
+
+二、位域操作与 bitset
+---------------------
+
+std::bitset<N>：固定 N 位的二进制数组，用于位操作和格式化输出。
+
+  std::bitset<4> bs(0x5);  // 0101
+  bs.to_string();          // "0101"
+
+ToBinary4(value)：
+  - 将 uint8_t 的低 4 位转为 "0bxxxx" 字符串。
+  - 用于协议调试/日志输出（如打印帧头部的标志位）。
+
+常见位运算：
+  - << n, >> n：左移/右移
+  - &, |, ^：按位与、或、异或
+  - data[0] >> 4：取高 4 位
+  - data[0] & 0x0F：取低 4 位
+
+---
+
+三、二进制协议帧解析
+--------------------
+
+项目中使用的字节跳动实时对话服务二进制 WebSocket 协议：
+
+协议头（4 字节，固定）：
+
+  Byte 0: [7:4] version       (协议版本)
+          [3:0] header_size  (头部大小单位，×4字节)
+  Byte 1: [7:4] message_type  (消息类型)
+          [3:0] message_flags(标志位)
+  Byte 2: [7:4] serialization(序列化方式)
+          [3:0] compression  (压缩方式)
+  Byte 3: reserved           (保留字节)
+
+message_type 枚举：
+  - CLIENT_FULL_REQUEST    = 0b0001
+  - CLIENT_AUDIO_ONLY_REQUEST = 0b0010
+  - SERVER_FULL_RESPONSE    = 0b1001
+  - SERVER_ACK             = 0b1011（含音频流）
+  - SERVER_ERROR_RESPONSE   = 0b1111
+
+message_flags：
+  - POS_SEQUENCE    = 0b0001 含正序列号
+  - NEG_SEQUENCE    = 0b0010 含负序列号
+  - MSG_WITH_EVENT  = 0b0100 含事件类型
+
+Payload 前可选字段（全部大端序）：
+  - sequence（4字节）  ：仅 flags 含序列号时
+  - event（4字节）     ：仅 flags 含 MSG_WITH_EVENT 时
+  - session_id        ：event 存在且非连接控制事件时
+  - connect_id        ：event 为连接事件时
+
+Payload 格式：
+  - payload_size（4字节大端 uint32）
+  - payload_data（payload_size 字节，JSON 或二进制 PCM）
+
+错误响应（SERVER_ERROR_RESPONSE）：
+  - error_code（4字节大端）
+  - payload_size（4字节大端）
+  - payload_data
+
+---
+
+四、Boost.Asio 网络编程
+-----------------------
+
+net::buffer()：
+  - 将 C++ 对象（std::string / std::vector<uint8_t>）包装为 Asio 可识别的缓冲区对象。
+  - 本身不复制数据，只保存指针和长度。
+  - 必须在 write() 调用完成前保持数据有效。
+
+常用模式：
+  ws_->write(net::buffer(message));        // 发送
+  ws_->read(buffer);                        // 接收
+  beast::buffers_to_string(buffer.data());  // buffer → std::string
+
+boost::beast：基于 Boost.Asio 的 HTTP/WebSocket 高层库。
+
+---
+
+五、JSON 解析
+-------------
+
+项目使用 nlohmann/json（header-only）：
+
+  auto j = nlohmann::json::parse(json_string);
+  j["field"];                    // 访问字段
+  j.contains("field");           // 检查字段是否存在
+  j["choices"][0]["message"]["content"].get<std::string>(); // 链式访问
+
+OpenAI 兼容 API 响应格式：
+  {
+    "choices": [
+      {
+        "message": {
+          "content": "AI 的回复文本"
+        }
+      }
+    ]
+  }
+
+异常类型：nlohmann::json::exception
+
+---
+
+六、std::atomic 原子操作
+-----------------------
+
+atomic<T>：保证多线程下对 T 的读写是原子操作，无数据竞争。
+
+atomic::exchange(desired)：
+  - 无条件将值设为 desired
+  - 返回修改前的旧值
+
+示例：
+  bool old = is_playing_audio.exchange(false);
+  // old = 修改前的值，is_playing_audio = false
+
+对比：
+  - exchange：总是写入，返回旧值
+  - compare_exchange_weak/strong：仅当当前值==期望值时才写入
+
+atomic<bool> vs bool：
+  - atomic<bool>：多个线程可能同时读写，必须用 atomic
+  - bool：只有一个线程访问，或访问已被 mutex 保护时可用
+
+---
+
+七、内存序（Memory Order）
+-------------------------
+
+6 种内存序（用于控制 CPU/编译器的指令重排）：
+
+  memory_order_relaxed  - 仅保证原子性，无同步
+  memory_order_acquire  - 读后屏障（后续读写不能重排到读之前）
+  memory_order_release  - 写前屏障（之前读写不能重排到写之后）
+  memory_order_acq_rel  - RMW 操作同时具有 acquire + release
+  memory_order_seq_cst  - 顺序一致（最强，默认）
+  memory_order_consume  - 数据依赖序（极少用）
+
+acq_rel 的含义（exchange 使用）：
+  - release 语义：当前线程在写入之前的所有非原子读写都对其他线程可见
+  - acquire 语义：当前线程在读取之后不能重排回读之前
+
+Release-Acquire 同步模式：
+  线程A（release写入）  ──→  线程B（acquire读取）
+       写入共享数据 ──→          读取时保证能看到 A 的写入
+
+项目中：
+  current_state_.exchange(new_state, memory_order_acq_rel); // 状态切换
+  current_state_.load(memory_order_acquire);               // 读取状态
+
+---
+
+八、移动语义（Move Semantics）
+-----------------------------
+
+std::move：将左值强制转为右值引用，触发移动构造/赋值。
+
+移动赋值 vs 拷贝赋值：
+  std::string a = "Hello World";
+  std::string b = a;           // 深拷贝，O(n)，分配新内存
+  std::string c = std::move(a);// 移动，O(1)，转移指针所有权
+
+移动前：
+  pending_answer: [data ptr] ──→ 堆内存 "Hello World..."
+
+移动后：
+  answer_to_process: [data ptr] ──→ 堆内存 "Hello World..."  ← 资源转移
+  pending_answer:    [data ptr] = nullptr / 空状态
+
+关键特性：
+  - 不分配新内存，只是转移资源所有权
+  - 原对象被置空（valid but unspecified state），可安全析构
+  - 对 std::string：移动赋值后 .empty() == true
+  - 短字符串（SSO，≤15字符）移动可能退化为拷贝
+
+本质：
+  移动 ≈ 浅拷贝的指针转移 + 原对象主动放弃资源所有权
+  - 类似浅拷贝：只拷贝指针，不分配新内存
+  - 不同于浅拷贝：原对象指针被置空，不会 double free
+
+---
+
+九、深拷贝 vs 浅拷贝
+-------------------
+
+浅拷贝：只拷贝指针值，两个对象指向同一块内存。
+  危险：析构时 double free。
+
+深拷贝：拷贝指针 + 分配新内存 + 复制数据，两个对象完全独立。
+
+移动：转移资源所有权，原对象置空。
+
+  ┌──────────┬──────────────┬──────────────┬──────────────┐
+  │          │ 浅拷贝        │ 深拷贝        │ 移动          │
+  ├──────────┼──────────────┼──────────────┼──────────────┤
+  │ 新分配内存│ ❌ 否         │ ✅ 是        │ ❌ 否        │
+  │ 时间复杂度│ O(1)        │ O(n)        │ O(1)        │
+  │ 原对象状态│ 不变（危险）  │ 不变         │ 被置空        │
+  │ 风险       │ double free  │ 无          │ 原对象不可用  │
+  └──────────┴──────────────┴──────────────┴──────────────┘
+
+---
+
+十、项目核心流程（面试对话）
+---------------------------
+
+1. 启动：Start() → InterviewSession::Initialize()
+   - 有简历PDF → LLMClient::GenerateQuestionsFromResume()
+   - 无简历 → 使用内置 llm_questions（json数组，含index）
+
+2. 开场白播放完毕（收到 TTS_END 事件）：
+   - ProcessPendingAnswer() → is_intro_done == false
+   - GetFirstQuestion() → 取 llm_questions[0]["question"]
+
+3. 发送文本到语音服务器：
+   - SendInterviewerPrompt(prompt)
+   - RealtimeClient::SendTextQuery(prompt)
+   - Protocol::BuildFullRequest(CHAT_TEXT_QUERY, ...)
+   - ws_->write(net::buffer(message))
+
+4. 接收音频并播放：
+   - 服务器返回 SERVER_ACK（payload 含 PCM 音频）
+   - 音频数据写入 audio_queue
+   - 播放线程消费 audio_queue → PlayAudio()
+   - 播放完毕 → is_playing_audio = false → 触发下一轮
+
+llm_questions 结构（json数组）：
+  [
+    {
+      "question": "问题文本",
+      "category": "分类",
+      "level": "难度",
+      "key_points": [],
+      "expected_keywords": []
+    }
+  ]
+  index 即数组下标，GetFirstQuestion() / GetNextQuestion() 按顺序读取。

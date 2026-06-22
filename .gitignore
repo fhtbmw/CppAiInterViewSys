@@ -1,0 +1,57 @@
+# CMake 构建输出
+out/
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+install_manifest.txt
+Makefile
+
+# 编译产物
+*.obj
+*.pdb
+*.lib
+*.dll
+*.exe
+*.ilk
+*.manifest
+*.res
+*.exp
+*.idb
+*.tlog
+*.log
+*.lastbuildstate
+
+# Visual Studio
+.vs/
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.suo
+*.ncb
+*.aps
+*.pdb.bak
+
+# CLion
+.idea/
+cmake-build-debug/
+cmake-build-release/
+
+# 第三方库（如果希望排除）
+# third_party/
+
+# Protobuf 生成文件
+*.pb.cc
+*.pb.h
+
+# 日志文件
+*.log
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# CMake Settings
+CMakeSettings.json.user

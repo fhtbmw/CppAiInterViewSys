@@ -1,0 +1,17 @@
+{
+  "name": "cpp-interview-system",
+  "version": "1.0.0",
+  "description": "C++ Technical Interview System with Real-time Audio Dialog (Qt GUI)",
+  "dependencies": [
+    "nlohmann-json",
+    "zlib",
+    "boost-system",
+    "boost-thread",
+    "boost-date-time",
+    "portaudio",
+    "curl",
+    "podofo",
+    "spdlog",
+    "utfcpp"
+  ]
+}
